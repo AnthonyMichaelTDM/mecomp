@@ -67,10 +67,14 @@ pub fn stft(signal: &[f32], window_length: usize, hop_length: usize) -> Array2<f
             fft.process(&mut signal.to_vec());
         }}
 
+        #[allow(
+            clippy::imprecise_flops,
+            reason = "`hypot` is a non-inlinable libm call, much slower than this"
+        )]
         stft_col.assign(
             &signal
                 .slice(s![..=half_window_length])
-                .mapv(|x| x.re.hypot(x.im)),
+                .mapv(|x| (x.re * x.re + x.im * x.im).sqrt()),
         );
     }
     stft.permuted_axes((1, 0))
