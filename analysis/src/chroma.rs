@@ -75,11 +75,11 @@ impl ChromaDesc {
     #[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
     #[inline]
     pub fn do_(&mut self, signal: &[f32]) -> AnalysisResult<()> {
-        let stft = stft(signal, Self::WINDOW_SIZE, 2205);
+        let mut stft = stft(signal, Self::WINDOW_SIZE, 2205);
         let tuning = estimate_tuning(self.sample_rate, &stft, Self::WINDOW_SIZE, 0.01, 12)?;
         let chroma = chroma_stft(
             self.sample_rate,
-            &stft,
+            &mut stft,
             Self::WINDOW_SIZE,
             self.n_chroma,
             tuning,
@@ -154,7 +154,7 @@ pub fn chroma_interval_features(chroma: &Array2<f32>) -> Array1<f32> {
         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     ]);
     let interval_feature_matrix = extract_interval_features(&chroma, &templates);
-    interval_feature_matrix.mean_axis(Axis(1)).unwrap()
+    interval_feature_matrix.mean_axis(Axis(1)).unwrap() // only happens if called on an empty array
 }
 
 #[must_use]
@@ -165,7 +165,7 @@ pub fn extract_interval_features(chroma: &Array2<f32>, templates: &Array2<i32>) 
     let n_cols = chroma.shape()[1];
 
     let chroma_t = chroma.t();
-    let mut f_intervals: Array2<f32> = Array::zeros((n_templates, n_cols));
+    let mut f_intervals: Array2<_> = Array::zeros((n_templates, n_cols));
 
     // precompute active indices for all templates
     let active_indices: Vec<Vec<usize>> = templates
@@ -220,7 +220,8 @@ pub fn normalize_feature_sequence(feature: &Array2<f32>) -> Array2<f32> {
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
     clippy::module_name_repetitions,
-    clippy::missing_inline_in_public_items
+    clippy::missing_inline_in_public_items,
+    clippy::cast_precision_loss
 )]
 pub fn chroma_filter(
     sample_rate: u32,
@@ -230,18 +231,15 @@ pub fn chroma_filter(
 ) -> AnalysisResult<Array2<f32>> {
     let ctroct = 5.0;
     let octwidth = 2.;
-    #[allow(clippy::cast_precision_loss)]
-    let n_chroma2 = (n_chroma >> 1) as f32;
-    #[allow(clippy::cast_precision_loss)]
     let n_chroma_float = n_chroma as f32;
+    let n_chroma2 = (n_chroma >> 1) as f32;
 
-    #[allow(clippy::cast_precision_loss)]
     let frequencies = Array::linspace(0., sample_rate as f32, n_fft + 1);
 
     let mut freq_bins = frequencies;
     hz_to_octs_inplace(&mut freq_bins, tuning, n_chroma);
-    freq_bins *= n_chroma_float;
-    freq_bins[0] = -1.5 * n_chroma_float + freq_bins[1];
+    freq_bins.mapv_inplace(|x| x * n_chroma_float);
+    freq_bins[0] = freq_bins[1] - 1.5 * n_chroma_float;
     let mut binwidth_bins = Array::ones(freq_bins.raw_dim());
     binwidth_bins
         .slice_mut(s![0..freq_bins.len() - 1])
@@ -253,14 +251,14 @@ pub fn chroma_filter(
         row.fill(idx as f32);
     }
 
-    d.zip_mut_with(&freq_bins, |d_elem, &fb| {
-        let x = fb - *d_elem;
+    d.zip_mut_with(&freq_bins, |d, &freq_bin| {
+        let x = -*d + freq_bin;
         let x = 10.0 * n_chroma_float + x + n_chroma2;
-        *d_elem = x % n_chroma_float - n_chroma2;
+        *d = x % n_chroma_float - n_chroma2;
     });
-    d.zip_mut_with(&binwidth_bins, |d_elem, &bb| {
-        let x = *d_elem / bb;
-        *d_elem = (-2. * x * x).exp();
+    d.zip_mut_with(&binwidth_bins, |d, &binwidth_bin| {
+        let x = *d / binwidth_bin;
+        *d = (-0.5 * (2. * x) * (2. * x)).exp();
     });
 
     let mut wts = d;
@@ -273,7 +271,7 @@ pub fn chroma_filter(
     }
 
     // Apply Gaussian tuning curve
-    freq_bins = (-0.5 * ((freq_bins / n_chroma_float - ctroct) / octwidth).powi(2)).exp();
+    freq_bins.mapv_inplace(|x| (-0.5 * ((x / n_chroma_float - ctroct) / octwidth).powi(2)).exp());
 
     wts *= &freq_bins;
 
@@ -351,7 +349,7 @@ pub fn pip_track(
             shift = avg / shift;
             #[allow(clippy::cast_precision_loss)]
             pitches.push(((i + beginning + 1) as f32 + shift) * sample_rate_float / n_fft as f32);
-            mags.push((0.5 * avg) * shift + elem);
+            mags.push(elem + 0.5 * avg * shift);
         }
     });
 
@@ -389,7 +387,7 @@ pub fn pitch_tuning(
 
     // Return the bin with the most reoccurring frequency.
     #[allow(clippy::cast_precision_loss)]
-    Ok((100. * resolution * (max_index as f32) - 50.) / 100.)
+    Ok((100. * resolution * max_index as f32 - 50.) / 100.)
 }
 
 #[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
@@ -407,28 +405,22 @@ pub fn estimate_tuning(
         return Ok(0.);
     }
 
-    let (filtered_pitch, filtered_mag): (Vec<N32>, Vec<N32>) = pitch
+    let (filtered_pitch, filtered_mag): (Vec<_>, Vec<_>) = pitch
         .iter()
         .zip(&mag)
         .filter(|&(&p, _)| p > 0.)
         .map(|(x, y)| (n32(*x), n32(*y)))
         .unzip();
 
-    let mut mag_copy = filtered_mag.clone();
-    let mid = mag_copy.len() / 2;
-    let threshold = *mag_copy
-        .select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap())
-        .1;
+    let mid = filtered_mag.len() / 2;
+    let threshold = *filtered_mag.clone().select_nth_unstable(mid).1;
 
     let pitch = filtered_pitch
         .iter()
         .zip(&filtered_mag)
-        .filter_map(
-            |(&p, &m)| {
-                if m >= threshold { Some(p.into()) } else { None }
-            },
-        )
-        .collect::<Array1<f32>>();
+        .filter(|&(_, &m)| m >= threshold)
+        .map(|(&p, _)| p.raw())
+        .collect::<Array1<_>>();
     pitch_tuning(pitch, resolution, bins_per_octave)
 }
 
@@ -440,14 +432,14 @@ pub fn estimate_tuning(
 #[inline]
 pub fn chroma_stft(
     sample_rate: u32,
-    spectrum: &Array2<f32>, // shape: (window_length / 2 + 1, signal.len().div_ceil(hop_length))
+    spectrum: &mut Array2<f32>, // shape: (window_length / 2 + 1, signal.len().div_ceil(hop_length))
     n_fft: usize,
     n_chroma: u32,
     tuning: f32,
 ) -> AnalysisResult<Array2<f32>> {
     let mut raw_chroma = chroma_filter(sample_rate, n_fft, n_chroma, tuning)?;
-
-    raw_chroma = raw_chroma.dot(&spectrum.pow2());
+    spectrum.mapv_inplace(|x| x * x);
+    raw_chroma = raw_chroma.dot(spectrum);
 
     // We want to maximize cache locality, and are iterating over columns,
     // so let's make sure our array is in column-major order.
@@ -459,7 +451,7 @@ pub fn chroma_stft(
         .to_owned();
 
     Zip::from(raw_chroma.columns_mut()).for_each(|mut row| {
-        let sum = row.sum(); // we know that our values are positive, so no need to use abs
+        let sum: f32 = row.iter().copied().map(f32::abs).sum();
         if sum >= f32::MIN_POSITIVE {
             row /= sum;
         }
@@ -478,6 +470,7 @@ mod test {
     };
     use ndarray::{Array2, arr1, arr2};
     use ndarray_npy::ReadNpyExt as _;
+    use pretty_assertions::assert_eq;
     use std::{fs::File, path::Path};
 
     #[test]
@@ -498,9 +491,8 @@ mod test {
             0.002_418_61,
         ]);
         for (expected, actual) in expected_features.iter().zip(&features) {
-            // original test wanted 000_000_01
             assert!(
-                0.000_000_1 > (expected - actual.abs()),
+                0.000_000_01 > (expected - actual.abs()),
                 "{expected} !~= {actual}"
             );
         }
@@ -542,10 +534,10 @@ mod test {
 
     #[test]
     fn test_normalize_feature_sequence() {
-        let array = arr2(&[[0.1, 0.3, 0.4], [1.1, 0.53, 1.01]]);
+        let array = arr2(&[[0.1, 0.3, 0.4, 0.], [1.1, 0.53, 1.01, 0.]]);
         let expected_array = arr2(&[
-            [0.083_333_33, 0.361_445_78, 0.283_687_94],
-            [0.916_666_67, 0.638_554_22, 0.716_312_06],
+            [0.083_333_33, 0.361_445_78, 0.283_687_94, 0.],
+            [0.916_666_67, 0.638_554_22, 0.716_312_06, 0.],
         ]);
 
         let normalized_array = normalize_feature_sequence(&array);
@@ -584,7 +576,7 @@ mod test {
             // original test wanted absolute error < 0.0000001
             let relative_error = (expected - actual).abs() / expected.abs();
             assert!(
-                relative_error < 0.01,
+                relative_error < 0.0001,
                 "relative error: {relative_error}, expected: {expected}, actual: {actual}"
             );
         }
@@ -597,12 +589,12 @@ mod test {
             .decode(Path::new("data/s16_mono_22_5kHz.flac"))
             .unwrap()
             .samples;
-        let stft = stft(&signal, 8192, 2205);
+        let mut stft = stft(&signal, 8192, 2205);
 
         let file = File::open("data/chroma.npy").unwrap();
         let expected_chroma = Array2::<f64>::read_npy(file).unwrap().mapv(|x| x as f32);
 
-        let chroma = chroma_stft(22050, &stft, 8192, 12, -0.049_999_999_999_999_99).unwrap();
+        let chroma = chroma_stft(22050, &mut stft, 8192, 12, -0.049_999_999_999_999_99).unwrap();
 
         assert!(!chroma.is_empty() && !expected_chroma.is_empty());
 
@@ -610,7 +602,7 @@ mod test {
             // original test wanted absolute error < 0.0000001
             let relative_error = (expected - actual).abs() / expected.abs();
             assert!(
-                relative_error < 0.01,
+                relative_error < 0.000_04,
                 "relative error: {relative_error}, expected: {expected}, actual: {actual}"
             );
         }
@@ -652,19 +644,17 @@ mod test {
     #[test]
     fn test_pitch_tuning() {
         let file = File::open("data/pitch-tuning.npy").unwrap();
-        let pitch = Array1::<f64>::read_npy(file).unwrap();
-        #[allow(clippy::cast_possible_truncation)]
-        let pitch = pitch.mapv(|x| x as f32);
+        let pitch = Array1::<f64>::read_npy(file).unwrap().mapv(|x| x as f32);
 
         let tuned = pitch_tuning(pitch, 0.05, 12).unwrap();
-        assert!(f32::EPSILON > (tuned + 0.1).abs(), "{tuned} != -0.1");
+        assert_eq!(-0.1, tuned, "{tuned} != -0.1");
     }
 
     #[test]
     fn test_pitch_tuning_no_frequencies() {
         let frequencies = arr1(&[]);
         let tuned = pitch_tuning(frequencies, 0.05, 12).unwrap();
-        assert!(f32::EPSILON > tuned.abs(), "{tuned} != 0");
+        assert_eq!(0.0, tuned, "{tuned} != 0.0");
     }
 
     #[test]
@@ -689,14 +679,14 @@ mod test {
         for (expected_pitches, actual_pitches) in expected_pitches.iter().zip(pitches.iter()) {
             // original test wanted 000_000_01
             assert!(
-                0.001 > (expected_pitches - actual_pitches).abs(),
+                0.000_3 > (expected_pitches - actual_pitches).abs(),
                 "{expected_pitches} !~= {actual_pitches}"
             );
         }
         for (expected_mags, actual_mags) in expected_mags.iter().zip(mags.iter()) {
             // original test wanted 000_000_01
             assert!(
-                0.001 > (expected_mags - actual_mags).abs(),
+                0.000_2 > (expected_mags - actual_mags).abs(),
                 "{expected_mags} !~= {actual_mags}"
             );
         }
@@ -714,7 +704,7 @@ mod test {
         for (expected, actual) in expected_filter.iter().zip(filter.iter()) {
             // original test wanted 0.000_000_001
             assert!(
-                0.000_1 > (expected - actual).abs(),
+                0.000_02 > (expected - actual).abs(),
                 "{expected} !~= {actual}"
             );
         }
@@ -793,8 +783,8 @@ mod test {
     #[case::minor_third("data/chroma/minor_third.ogg", 2)]
     #[case::major_third("data/chroma/major_third.ogg", 3)]
     #[case::perfect_fourth("data/chroma/perfect_fourth.ogg", 4)]
-    #[case::tritone("data/chroma/tritone.ogg", 5)]
     #[case::perfect_fifth("data/chroma/perfect_fifth.ogg", 4)]
+    #[case::tritone("data/chroma/tritone.ogg", 5)]
     #[case::minor_sixth("data/chroma/minor_sixth.ogg", 3)]
     #[case::major_sixth("data/chroma/major_sixth.ogg", 2)]
     #[case::minor_seventh("data/chroma/minor_seventh.ogg", 1)]
@@ -819,6 +809,50 @@ mod test {
                     assert!(v < 0.0);
                 }
             }
+        }
+    }
+
+    #[rstest::rstest]
+    // Silence leads to values close to zero.
+    #[case::silence("data/silence.ogg", vec![
+                    -0.183_503_39,
+                    -0.183_503_39,
+                    -0.183_503_39,
+                    -0.183_503_39,
+                    -0.183_503_39,
+                    -0.183_503_39,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ])]
+    // Same for white noise, since all bins have ~the same energy.
+    // It's not perfect zeros though because the original data is more
+    // "noisy" (pun intended).
+    #[case::white_noise("data/white_noise.mp3", vec![
+                    -0.175_318_48,
+                    -0.180_441_8,
+                    -0.183_547_97,
+                    -0.185_850_62,
+                    -0.187_551_2,
+                    -0.188_385_19,
+                    -0.000_266_432_76,
+                    -0.000_277_042_4,
+                    0.001_605_510_7,
+                    -0.001_063_942_9,
+                ])]
+    fn test_end_result_edge_cases(#[case] path: &str, #[case] expected_values: Vec<f32>) {
+        let song = Decoder::new().unwrap().decode(Path::new(path)).unwrap();
+        let mut chroma_desc = ChromaDesc::new(SAMPLE_RATE, 12);
+        chroma_desc.do_(&song.samples).unwrap();
+        // assert_eq!(expected_values, chroma_desc.get_value());
+
+        for (expected, actual) in expected_values.iter().zip(chroma_desc.get_value().iter()) {
+            // original test wanted 0.000_000_01
+            assert!(
+                0.001_5 > (expected - actual).abs(),
+                "Expected: {expected}, Actual: {actual}"
+            );
         }
     }
 }
