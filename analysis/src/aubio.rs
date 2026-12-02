@@ -1544,10 +1544,8 @@ mod tests {
             let mut dispatched = vec![0.0; n];
             vec_autocorr(&input, &mut dispatched);
             for (a, b) in dispatched.iter().zip(&expected) {
-                assert!(
-                    (a - b).abs() <= 1e-4 * b.abs().max(1e-3),
-                    "n = {n}: {a} vs {b}"
-                );
+                let tolerance = (1e-5 * b.abs()).max(1e-8);
+                assert!((a - b).abs() <= tolerance, "n = {n}: {a} vs {b}");
             }
         }
     }
@@ -1559,8 +1557,9 @@ mod tests {
             let expected = level_lin_reference(&input);
 
             for value in [level_lin(&input)] {
+                let tolerance = (3e-6 * expected.abs()).max(1e-9);
                 assert!(
-                    (value - expected).abs() <= 1e-4 * expected.abs().max(1e-3),
+                    (value - expected).abs() <= tolerance,
                     "n = {n}: {value} vs {expected}"
                 );
             }
@@ -1574,8 +1573,9 @@ mod tests {
             let expected = spectral_centroid_reference(&input);
 
             for value in [spectral_centroid(&input)] {
+                let tolerance = (5e-5 * expected.abs()).max(1e-8);
                 assert!(
-                    (value - expected).abs() <= 1e-4 * expected.abs().max(1e-3),
+                    (value - expected).abs() <= tolerance,
                     "n = {n}: {value} vs {expected}"
                 );
             }
