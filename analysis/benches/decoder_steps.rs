@@ -33,54 +33,8 @@ fn bench_decoder_steps_symphonia_source(c: &mut Criterion) {
                         MediaSourceStream::new(file, MediaSourceStreamOptions::default())
                     },
                     |mss| {
-                        let source = SymphoniaSource::new(mss, false).unwrap();
+                        let source = SymphoniaSource::new(mss).unwrap();
                         black_box(source.into_iter().collect::<Vec<f32>>());
-                    },
-                );
-            },
-        );
-    }
-}
-
-fn bench_decoder_steps_downmix(c: &mut Criterion) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("data")
-        .canonicalize()
-        .unwrap();
-
-    let mut group =
-        c.benchmark_group("mecomp-analysis: decoder.rs: MecompDecoder::into_mono_samples");
-
-    let files = &[
-        "s16_mono_22_5kHz.flac",
-        "s16_stereo_22_5kHz.flac",
-        "s32_mono_44_1_kHz.flac",
-        "s32_stereo_44_1_kHz.flac",
-        "s32_stereo_44_1_kHz.mp3",
-        "5_mins_of_noise_stereo_48kHz.ogg",
-    ];
-
-    for file in files {
-        group.bench_with_input(
-            BenchmarkId::from_parameter(file),
-            &path.join(file),
-            |b, path| {
-                let source = SymphoniaSource::new(
-                    MediaSourceStream::new(
-                        Box::new(File::open(path).unwrap()),
-                        MediaSourceStreamOptions::default(),
-                    ),
-                    false,
-                )
-                .unwrap();
-                let channels = source.channels();
-                let samples: Vec<f32> = source.collect();
-                b.iter_with_setup(
-                    || (samples.clone(), channels),
-                    |(samples, channels)| {
-                        let mono_samples = Decoder::into_mono_samples(samples, channels).unwrap();
-
-                        black_box(mono_samples);
                     },
                 );
             },
@@ -111,18 +65,13 @@ fn bench_decoder_steps_resample(c: &mut Criterion) {
             BenchmarkId::from_parameter(file),
             &path.join(file),
             |b, path| {
-                let source = SymphoniaSource::new(
-                    MediaSourceStream::new(
-                        Box::new(File::open(path).unwrap()),
-                        MediaSourceStreamOptions::default(),
-                    ),
-                    false,
-                )
+                let source = SymphoniaSource::new(MediaSourceStream::new(
+                    Box::new(File::open(path).unwrap()),
+                    MediaSourceStreamOptions::default(),
+                ))
                 .unwrap();
                 let sample_rate = source.sample_rate();
-                let channels = source.channels();
-                let samples: Vec<f32> =
-                    Decoder::into_mono_samples(source.collect(), channels).unwrap();
+                let samples: Vec<f32> = source.collect();
                 b.iter_with_setup(
                     || (samples.clone(), sample_rate, Decoder::new().unwrap()),
                     |(samples, sample_rate, decoder)| {
@@ -140,7 +89,6 @@ fn bench_decoder_steps_resample(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_decoder_steps_symphonia_source,
-    bench_decoder_steps_downmix,
     bench_decoder_steps_resample,
 );
 criterion_main!(benches);

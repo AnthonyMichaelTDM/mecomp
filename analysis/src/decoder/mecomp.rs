@@ -27,7 +27,7 @@ const CHUNK_SIZE: usize = 4096;
 
 /// Struct used by the symphonia-based bliss decoders to decode audio files
 ///
-/// When iterated over, yields decoded audio samples downmixed to mono if created with the `downmix` flag set to `true`.
+/// When iterated over, yields decoded audio samples downmixed to mono.
 #[doc(hidden)]
 pub struct SymphoniaSource {
     decoder: Box<dyn AudioDecoder>,
@@ -36,8 +36,7 @@ pub struct SymphoniaSource {
     /// The audio buffer used for storing decoded audio samples.
     /// We decode a packet, convert it to f32, then store it here
     buffer: AudioBuffer<f32>,
-    /// The mono/interleaved buffer used for storing downmixed/interleaved audio samples.
-    /// This is used after downmixing the decoded audio to a single channel. or after interleaving all the channels
+    /// The buffer used for storing decoded audio samples after downmixing them to mono.
     output: Vec<f32>,
     /// current position of the iterator in the current audio packet
     current_offset: usize,
@@ -49,27 +48,20 @@ pub struct SymphoniaSource {
     channels: usize,
     /// Track ID of the audio track
     track_id: u32,
-    /// Whether samples should be downmixed to mono or interleaves
-    downmix: bool,
 }
 
 impl SymphoniaSource {
     /// Create a new `SymphoniaSource` from a `MediaSourceStream`
     ///
-    /// The `downmix` flag determines whether the output should be downmixed to mono (true) or interleaved multi-channel (false)
-    ///
     /// # Errors
     ///
     /// This function will return an error if the `MediaSourceStream` does not contain any streams, or if the stream
     /// is not supported by the decoder.
-    pub fn new(mss: MediaSourceStream, downmix: bool) -> Result<Self, Error> {
-        Self::init(mss, downmix)?.ok_or(Error::DecodeError("No Audio Streams"))
+    pub fn new(mss: MediaSourceStream) -> Result<Self, Error> {
+        Self::init(mss)?.ok_or(Error::DecodeError("No Audio Streams"))
     }
 
-    fn init(
-        mss: MediaSourceStream,
-        downmix: bool,
-    ) -> symphonia::core::errors::Result<Option<Self>> {
+    fn init(mss: MediaSourceStream) -> symphonia::core::errors::Result<Option<Self>> {
         let hint = Hint::new();
         let format_opts = FormatOptions {
             enable_gapless: true,
@@ -120,7 +112,6 @@ impl SymphoniaSource {
             track_id,
             format: probed_format,
             items_yielded: 0,
-            downmix,
         }))
     }
 
@@ -159,51 +150,6 @@ impl SymphoniaSource {
         crate::simd::column_wise_scaled_sum(planes.planes(), mono, scale);
     }
 
-    /// Interleaves the given decoded audio planes into a single buffer.
-    ///
-    /// # Arguments
-    ///
-    /// * `decoded` - The decoded audio buffer containing the original multi-channel audio.
-    /// * `interleaved` - The output buffer where the interleaved samples will be stored.
-    fn interleave(decoded: &AudioBuffer<f32>, interleaved: &mut Vec<f32>) {
-        let channels = decoded.spec().channels.count();
-        let frames = decoded.frames();
-
-        let planes = decoded.planes();
-        let planes = planes.planes();
-
-        interleaved.clear();
-        interleaved.resize(frames * channels, 0.0);
-
-        let mut i = 0;
-
-        // Copy planes in pairs when possible, it is substantially faster.
-        // Could use the same pattern to copy in triplets, but to ease future migration to symphonia 0.6 I won't
-        while channels - i > 1 {
-            let src0 = planes[i];
-            let src1 = planes[i + 1];
-
-            for ((&s0, &s1), d) in src0
-                .iter()
-                .zip(src1)
-                .zip(interleaved.chunks_exact_mut(channels))
-            {
-                d[i] = s0;
-                d[i + 1] = s1;
-            }
-            i += 2;
-        }
-
-        // copy the final plane.
-        while i < channels {
-            let src = planes[i];
-            for (&s, d) in src.iter().zip(interleaved.chunks_exact_mut(channels)) {
-                d[i] = s;
-            }
-            i += 1;
-        }
-    }
-
     #[inline]
     #[must_use]
     pub const fn total_duration(&self) -> Option<Duration> {
@@ -228,12 +174,8 @@ impl Iterator for SymphoniaSource {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         let upper = self.total_duration.map(|dur| {
-            usize::try_from(if self.downmix {
-                (dur.as_secs() + 1) * u64::from(self.sample_rate)
-            } else {
-                (dur.as_secs() + 1) * u64::from(self.sample_rate) * self.channels as u64
-            })
-            .map_or(usize::MAX, |n| n.saturating_sub(self.items_yielded))
+            usize::try_from((dur.as_secs() + 1) * u64::from(self.sample_rate))
+                .map_or(usize::MAX, |n| n.saturating_sub(self.items_yielded))
         });
 
         (self.output.len() - self.current_offset, upper)
@@ -283,13 +225,8 @@ impl Iterator for SymphoniaSource {
         }
         decoded.convert(&mut self.buffer);
 
-        if self.downmix {
-            // then downmix the decoded audio to mono.
-            Self::downmix_to_mono(&self.buffer, &mut self.output);
-        } else {
-            // then interleave the decoded audio into the mono buffer.
-            Self::interleave(&self.buffer, &mut self.output);
-        }
+        // Downmix the decoded audio to mono.
+        Self::downmix_to_mono(&self.buffer, &mut self.output);
 
         self.current_offset = 1;
         self.items_yielded += 1;
@@ -323,70 +260,6 @@ impl MecompDecoder {
         resampler.attach(Ok(first));
 
         Ok(Self { resampler })
-    }
-
-    /// we need to collapse the audio source into one channel
-    /// channels are interleaved, so if we have 2 channels, `[1, 2, 3, 4]` and `[5, 6, 7, 8]`,
-    /// they will be stored as `[1, 5, 2, 6, 3, 7, 4, 8]`
-    ///
-    /// For stereo sound, we can make this mono by averaging the channels and multiplying by the square root of 2,
-    /// This recovers the exact behavior of ffmpeg when converting stereo to mono, however for 2.1 and 5.1 surround sound,
-    /// ffmpeg might be doing something different, and I'm not sure what that is (don't have a 5.1 surround sound file to test with)
-    ///
-    /// TODO: Figure out how ffmpeg does it for 2.1 and 5.1 surround sound, and do it the same way
-    #[inline]
-    #[doc(hidden)]
-    pub fn into_mono_samples(
-        source: Vec<f32>,
-        num_channels: usize,
-    ) -> Result<Vec<f32>, AnalysisError> {
-        match num_channels {
-            // no channels
-            0 => Err(AnalysisError::DecodeError(Error::DecodeError(
-                "The audio source has no channels",
-            ))),
-            // mono
-            1 => Ok(source),
-            // stereo
-            2 => {
-                let len = source.len() / 2;
-                let mut result = vec![0f32; len];
-                let scale = SQRT_2 * 0.5;
-
-                // process 8 stereo pairs (16 floats) at a time for better SIMD utilization
-                let (src_chunks, src_remainder) = source.as_chunks::<16>();
-                let (dest_chunks, dest_remainder) = result.as_chunks_mut::<8>();
-
-                for (src, dest) in src_chunks.iter().zip(dest_chunks) {
-                    // compiler should auto-vectorize this
-                    for i in 0..8 {
-                        dest[i] = (src[2 * i] + src[2 * i + 1]) * scale;
-                    }
-                }
-
-                // process the remainder
-                for (i, chunk) in src_remainder.as_chunks::<2>().0.iter().enumerate() {
-                    dest_remainder[i] = (chunk[0] + chunk[1]) * scale;
-                }
-
-                Ok(result)
-            }
-            // 2.1 or 5.1 surround
-            _ => {
-                log::warn!(
-                    "The audio source has more than 2 channels (might be 2.1 or 5.1 surround sound), will collapse to mono by averaging the channels"
-                );
-
-                #[allow(clippy::cast_precision_loss)]
-                let num_channels_f32 = num_channels as f32;
-                let mono_samples = source
-                    .chunks_exact(num_channels)
-                    .map(|chunk| chunk.iter().sum::<f32>() / num_channels_f32)
-                    .collect();
-
-                Ok(mono_samples)
-            }
-        }
     }
 
     /// Resample the given mono samples to 22050 Hz
@@ -472,7 +345,7 @@ impl Decoder for MecompDecoder {
         // create the media source stream
         let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
 
-        let source = SymphoniaSource::new(mss, true)?;
+        let source = SymphoniaSource::new(mss)?;
 
         // Convert the audio source into a mono channel
         let sample_rate = source.sample_rate;
