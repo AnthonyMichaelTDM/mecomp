@@ -264,76 +264,7 @@ pub fn lagged_cross_correlation(a: &[f32], b: &[f32], output: &mut [f32]) {
 
     let level = Level::new();
     dispatch!(level, simd => lagged_cross_correlation_f32s(simd, a, b, output));
-
-    // let n = a.len();
-    // for i in 0..output.len() {
-    //     let mut sum = 0.0;
-    //     for j in i..n {
-    //         sum += a[j - i] * a[j];
-    //     }
-    //     output[i] = sum / (n - i) as f32;
-    // }
 }
-
-// #[cfg(target_arch = "x86_64")]
-// #[target_feature(enable = "avx2")]
-// unsafe fn lagged_dot_products_avx2<const FMA: bool>(
-//     left: &[f32],
-//     right: &[f32],
-//     output: &mut [f32],
-// ) {
-//     use std::arch::x86_64::{
-//         _mm256_add_ps, _mm256_broadcast_ss, _mm256_loadu_ps, _mm256_mul_ps,
-//         _mm256_permutevar8x32_ps, _mm256_setr_epi32, _mm256_storeu_ps,
-//     };
-
-//     let n = left.len();
-//     let reverse = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
-
-//     let (output_chunks, output_remainder) = output.as_chunks_mut::<WIDTH>();
-//     for (block_index, output_chunk) in output_chunks.iter_mut().enumerate() {
-//         let block_start = block_index * WIDTH;
-//         let mut initial = [0.0; WIDTH];
-//         for j in block_start..block_start + WIDTH - 1 {
-//             let x = right[j];
-//             for k in 0..=(j - block_start) {
-//                 initial[k] = madd_f32::<FMA>(left[j - block_start - k], x, initial[k]);
-//             }
-//         }
-
-//         // SAFETY: `initial` contains exactly WIDTH floats.
-//         let mut acc = unsafe { _mm256_loadu_ps(initial.as_ptr()) };
-//         for (j, &right_value) in right.iter().enumerate().skip(block_start + WIDTH - 1) {
-//             let x = _mm256_broadcast_ss(&right_value);
-//             let window_start = j - block_start + 1 - WIDTH;
-//             // SAFETY: each window spans 8 input values ending at j - block_start.
-//             let window = unsafe { _mm256_loadu_ps(left.as_ptr().add(window_start)) };
-//             let reversed = _mm256_permutevar8x32_ps(window, reverse);
-//             acc = if FMA {
-//                 // SAFETY: the caller selects this specialization only when FMA is available.
-//                 unsafe { std::arch::x86_64::_mm256_fmadd_ps(reversed, x, acc) }
-//             } else {
-//                 let products = _mm256_mul_ps(reversed, x);
-//                 _mm256_add_ps(acc, products)
-//             };
-//         }
-
-//         // SAFETY: output_chunk contains exactly WIDTH writable floats.
-//         unsafe {
-//             _mm256_storeu_ps(output_chunk.as_mut_ptr(), acc);
-//         }
-//     }
-
-//     #[allow(clippy::cast_precision_loss)]
-//     for (offset, output) in output_remainder.iter_mut().enumerate() {
-//         let lag = output_chunks.len() * WIDTH + offset;
-//         let mut sum = 0.0;
-//         for j in lag..n {
-//             sum = madd_f32::<FMA>(left[j - lag], right[j], sum);
-//         }
-//         *output = sum;
-//     }
-// }
 
 #[cfg(test)]
 mod tests {
